@@ -32,7 +32,7 @@ If your goal is just “make MA control AmpliPi reliably,” use the **Music Ass
 
 ## 2) Quick glossary (plain English)
 
-- **Zone** = a room output (Office, Kitchen, etc.)
+- **Zone** = an amplifier output assigned to a room
 - **Source** = AmpliPi input channel feeding a zone
 - **Group** = multiple zones sharing the same source
 - **Power Off in MA (this provider)** = mute + detach source (does **not** disable the zone)
@@ -55,9 +55,7 @@ You should already have:
 
 ### Step A: Put provider files on host
 
-Copy `ma_provider/amplipi` from this repo to your Docker host, for example:
-
-- `/opt/music-assistant/providers/amplipi`
+Copy `ma_provider/amplipi` from this repo to a folder on your Docker host. Replace `/path/to/provider/amplipi` and `/path/to/music-assistant-data` in the examples with the actual host paths.
 
 ### Step B: Mount provider into MA container
 
@@ -72,19 +70,17 @@ services:
     container_name: music-assistant
     restart: unless-stopped
     network_mode: host
-    environment:
-      - TZ=America/Los_Angeles
     volumes:
-      - /opt/music-assistant/data:/data
-      - /opt/music-assistant/providers/amplipi:/app/venv/lib/python3.13/site-packages/music_assistant/providers/amplipi
+      - /path/to/music-assistant-data:/data
+      - /path/to/provider/amplipi:/app/venv/lib/python3.13/site-packages/music_assistant/providers/amplipi
 ```
 
 If you only need the mount line, here it is:
 
 ```yaml
 volumes:
-  - /opt/music-assistant/data:/data
-  - /opt/music-assistant/providers/amplipi:/app/venv/lib/python3.13/site-packages/music_assistant/providers/amplipi
+  - /path/to/music-assistant-data:/data
+  - /path/to/provider/amplipi:/app/venv/lib/python3.13/site-packages/music_assistant/providers/amplipi
 ```
 
 > Important: The `python3.13` part may change on future MA images.
@@ -171,7 +167,9 @@ Recent provider builds include announce-specific debug markers such as:
 
 ### Start playback on one zone
 
-MA selects a source and starts playback.
+MA selects a source and starts playback. The native provider requests queue flow mode, so Music Assistant sends consecutive songs in one stream and tracks the song boundaries itself.
+
+After updating the provider, restart Music Assistant and start a fresh queue. To check for intermittent dropouts, let at least 30 tracks advance on their own. Trigger your usual Home Assistant sound once while music is playing and once while the zone is idle.
 
 ### Add a zone to group
 
@@ -203,7 +201,38 @@ If stream is not currently playing, press Play.
 
 ---
 
-## 8) Upgrade checklist (important)
+## 8) Update the provider or Music Assistant
+
+### Deploy a provider update from a separate checkout
+
+Run these commands on the Docker host from the repository where you ran `git pull`. If you use a staging checkout, Docker may be using a separate copy of the provider.
+
+```bash
+realpath ma_provider/amplipi
+docker inspect music-assistant \
+  --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
+```
+
+Find the mount whose container path ends in `/providers/amplipi`. The path on the left is the live provider folder on the host. If it matches the `realpath` output, the pulled files are already mounted. Run `docker restart music-assistant` to load them.
+
+If the paths differ, copy the updated provider files into the live folder before restarting. The example below updates `player.py`. Set `provider_dir` to the live path shown by `docker inspect`.
+
+```bash
+provider_dir=/path/to/provider/amplipi
+backup="$provider_dir/player.py.bak.$(date +%Y%m%d-%H%M%S)"
+sudo cp -p "$provider_dir/player.py" "$backup" &&
+sudo cp ma_provider/amplipi/player.py "$provider_dir/player.py" &&
+sudo cmp ma_provider/amplipi/player.py "$provider_dir/player.py" &&
+docker restart music-assistant
+```
+
+The restart runs after `cmp` confirms the live file matches the checkout. Check `docker logs --tail 100 music-assistant` for startup errors, then [verify music and Home Assistant audio](#start-playback-on-one-zone).
+
+To roll back from the same shell, run `sudo cp -p "$backup" "$provider_dir/player.py" && docker restart music-assistant`. If you opened a new shell, use the full path to the timestamped backup file.
+
+If `docker inspect` shows no AmpliPi provider mount, follow the [Docker mount setup](#step-b-mount-provider-into-ma-container).
+
+### Upgrade the Music Assistant Docker image
 
 When upgrading Music Assistant Docker image:
 
@@ -259,6 +288,10 @@ Likely cause: Python minor version path changed in container.
 Fix:
 - update mount target path
 - restart MA
+
+### Problem: Music goes silent between tracks
+
+Check the Music Assistant logs around the dropout for `playback_state_change` and `did not start requested playback`. Record the Music Assistant version, the AmpliPi firmware version, the affected zone, and whether a Home Assistant sound played around the same time. These details help distinguish a stalled Music Assistant stream from a source change on AmpliPi.
 
 ---
 

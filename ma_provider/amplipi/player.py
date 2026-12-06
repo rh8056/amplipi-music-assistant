@@ -9,6 +9,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
+from music_assistant_models.errors import PlayerCommandFailed
 from music_assistant_models.player import DeviceInfo
 from music_assistant_models.enums import PlaybackState, PlayerFeature, PlayerType
 
@@ -43,19 +44,15 @@ class AmpliPiPlayer(Player):
         self.last_source_id: int = -1
         self.last_stream_id: int = -1
         self.last_stream_supported_cmds: list[str] = []
-        self._last_play_cmd_ts: float = 0.0
-        self._last_play_media_start_ts: float = 0.0
-        self._last_pause_cmd_ts: float = 0.0
-        self._replay_guard_started_ts: float = 0.0
-        self._replay_guard_media_uri: str | None = None
-        self._last_media_uri: str | None = None
+        self._transport_lock = asyncio.Lock()
+        self._transport_generation = 0
+        self._last_clock_tick: float | None = None
+        self._media_url: str | None = None
+        self._media_source_id = -1
+        self._media_stream_id = -1
         self._pending_media: PlayerMedia | None = None
-        self._pending_media_source_id: int = -1
         self._pending_media_until: float = 0.0
         self._sync_leader: str | None = None
-        self._last_logged_playback_state: PlaybackState | None = None
-        # Enable queue-tail detection for replay guard handling at end-of-queue.
-        self._enable_queue_tail_detection: bool = True
         self._announce_source_active: bool = False
         self._resume_after_announce: bool = False
         self._announce_snapshot_valid: bool = False
@@ -105,6 +102,11 @@ class AmpliPiPlayer(Player):
         """Return sync leader player id if this player is grouped as follower."""
         return self._sync_leader
 
+    @property
+    def requires_flow_mode(self) -> bool:
+        """Keep queue track transitions on the Music Assistant stream server."""
+        return True
+
     def _log_debug(self, msg: str, *args: Any, **kwargs: Any) -> None:
         if self.provider.logger.isEnabledFor(logging.DEBUG):
             self.provider.logger.debug(
@@ -145,7 +147,8 @@ class AmpliPiPlayer(Player):
         """Return polling interval in seconds."""
         return 1 if (
             self._attr_playback_state == PlaybackState.PLAYING
-            or time.monotonic() < self._pending_media_until
+            or self._pending_media is not None
+            or self._announce_source_active
         ) else 30
 
     @staticmethod
@@ -155,40 +158,18 @@ class AmpliPiPlayer(Player):
         match = re.search(r"stream=(\d+)", source_input)
         return int(match.group(1)) if match else -1
 
-    def _current_media_uri(self) -> str | None:
-        """Return current media URI when known."""
-        media = self._attr_current_media
-        if media is not None:
-            return getattr(media, "uri", None)
-        return self._last_media_uri
-
-    def _queue_tail_reached(self) -> bool:
-        """Best-effort signal that current queue item is at/near end and no next item exists."""
-        if not self._enable_queue_tail_detection:
-            return False
-
-        try:
-            queue = self.mass.player_queues.get(self.player_id)
-        except Exception:  # noqa: BLE001
-            return False
-        if not queue:
-            return False
-
-        next_item = getattr(queue, "next_item", None)
-        current_item = getattr(queue, "current_item", None)
-        if next_item is not None or current_item is None:
-            return False
-
-        try:
-            elapsed = float(getattr(queue, "elapsed_time", 0) or 0)
-            duration = float(getattr(current_item, "duration", 0) or 0)
-        except (TypeError, ValueError):
-            return False
-        if duration <= 0:
-            return False
-
-        # tolerate small timing jitter at track tail
-        return elapsed >= (duration - 1.0)
+    def _clear_media(self) -> None:
+        """Release the provider's current Music Assistant stream."""
+        self._pending_media = None
+        self._pending_media_until = 0.0
+        self._media_url = None
+        self._media_source_id = -1
+        self._media_stream_id = -1
+        self._attr_current_media = None
+        self._attr_active_source = None
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self._last_clock_tick = None
 
     async def _resolve_playable_uri(self, media: PlayerMedia) -> str:
         """Resolve a directly playable URI for AmpliPi.
@@ -207,30 +188,17 @@ class AmpliPiPlayer(Player):
         if isinstance(uri, str) and uri.startswith(("http://", "https://")):
             return uri
 
-        streams_controller = getattr(self.mass, "streams", None)
-        if streams_controller is None:
+        if uri.startswith(("/", "file://")):
             return uri
 
-        for method_name in ("resolve_stream_url", "get_stream_url", "create_stream_url"):
-            method = getattr(streams_controller, method_name, None)
-            if not callable(method):
-                continue
-
-            for args in ((media,), (uri,), (self.player_id, media), (self.player_id, uri)):
-                try:
-                    result = method(*args)
-                    if inspect.isawaitable(result):
-                        result = await result
-                except TypeError:
-                    continue
-                except Exception as err:  # noqa: BLE001
-                    self._log_debug("play uri resolve failed method=%s args=%s err=%s", method_name, args, err)
-                    continue
-
-                if isinstance(result, str) and result:
-                    return result
-
-        return uri
+        resolver = getattr(getattr(self.mass, "streams", None), "resolve_stream_url", None)
+        if callable(resolver):
+            url = resolver(self.player_id, media)
+            if inspect.isawaitable(url):
+                url = await url
+            if isinstance(url, str) and url.startswith(("http://", "https://")):
+                return url
+        raise PlayerCommandFailed("Music Assistant did not provide a playable URL for AmpliPi")
 
     async def _set_zone(self, payload: dict[str, Any]) -> None:
         """Patch zone values with fallback to POST."""
@@ -256,6 +224,10 @@ class AmpliPiPlayer(Player):
     async def _play_with_retry(self, attempts: int = 3, delay_seconds: float = 0.25) -> bool:
         for _ in range(attempts):
             await self.poll()
+            if self._announce_source_active:
+                return False
+            if self._attr_playback_state == PlaybackState.PLAYING:
+                return True
             if await self._exec_stream_cmd("play"):
                 return True
             await asyncio.sleep(delay_seconds)
@@ -325,12 +297,15 @@ class AmpliPiPlayer(Player):
                 continue
             member._attr_playback_state = self._attr_playback_state
             member._attr_current_media = self._attr_current_media
+            member._attr_active_source = self._attr_active_source
             member._attr_powered = self._attr_powered
             member._attr_elapsed_time = self._attr_elapsed_time
             member._attr_elapsed_time_last_updated = self._attr_elapsed_time_last_updated
             member.update_state()
 
-    def _select_source_for_play(self, sources: list[dict[str, Any]], zones: list[dict[str, Any]]) -> int:
+    def _select_source_for_play(
+        self, sources: list[dict[str, Any]], zones: list[dict[str, Any]], current_source_id: int
+    ) -> int:
         """Pick a source that avoids pulling in non-group zones when possible."""
         grouped_zone_ids = {self.zone_id}
         for member_id in self._attr_group_members:
@@ -349,8 +324,8 @@ class AmpliPiPlayer(Player):
                 external_source_ids.add(sid)
 
         # Reuse current source only if it is not feeding external zones.
-        if self.last_source_id >= 0 and self.last_source_id not in external_source_ids:
-            return self.last_source_id
+        if current_source_id >= 0 and current_source_id not in external_source_ids:
+            return current_source_id
 
         # Prefer configured fallback first (commonly source_id=0 for best codec/bitrate support)
         # when it is not feeding external zones.
@@ -375,7 +350,12 @@ class AmpliPiPlayer(Player):
 
     async def poll(self) -> None:
         """Poll player for updates."""
+        if self._transport_lock.locked():
+            return
+        generation = self._transport_generation
         data = await self.provider._request(self.host, "GET", "/api")
+        if generation != self._transport_generation:
+            return
         zones = data.get("zones", [])
         sources = data.get("sources", [])
 
@@ -395,8 +375,10 @@ class AmpliPiPlayer(Player):
         self._attr_volume_level = int(max(0.0, min(1.0, float(zone.get("vol_f", 0.5)))) * 100)
 
         source_id = int(zone.get("source_id", -1))
+        source_info: dict[str, Any] = {}
         source_state = "stopped"
         source_input = None
+        stream_url = None
         stream_supported_cmds: list[str] = []
         if source_id >= 0:
             src = next((s for s in sources if int(s.get("id", -1)) == source_id), None)
@@ -409,17 +391,19 @@ class AmpliPiPlayer(Player):
         self._attr_powered = source_id >= 0 and not bool(zone.get("disabled", False))
 
         stream_id = self._parse_stream_id(source_input)
-        source_name = str(source_info.get("name") or "") if source_id >= 0 else ""
+        source_name = str(source_info.get("name") or "")
         is_announce_source = source_name.lower().startswith("announcement")
         if stream_id >= 0:
-            stream = next((s for s in data.get("streams", []) if int(s.get("id", -1)) == stream_id), None)
+            stream = next((s for s in data.get("streams", []) if int(s.get("id", -1)) == stream_id), {})
+            stream_url = stream.get("url")
             stream_supported_cmds = (
-                (stream or {}).get("info", {}).get("stream_cmds", [])
-                or (stream or {}).get("stream_cmds", [])
+                source_info.get("supported_cmds")
+                or (stream.get("info") or {}).get("stream_cmds")
+                or stream.get("stream_cmds")
                 or []
             )
-            stream_name = str((stream or {}).get("name") or "")
-            stream_type = str((stream or {}).get("type") or "")
+            stream_name = str(stream.get("name") or "")
+            stream_type = str(stream.get("type") or "")
             if not is_announce_source and (
                 stream_name.lower().startswith("announcement") or stream_type.lower() == "announcement"
             ):
@@ -448,63 +432,73 @@ class AmpliPiPlayer(Player):
                 self._attr_playback_state,
             )
 
-        if previous_stream_id != stream_id:
-            self._attr_elapsed_time = 0
-            self._attr_elapsed_time_last_updated = time.time()
-            # /api/play can assign its new stream after the first poll. Keep the
-            # MA queue item through that handoff, but discard it for an unrelated
-            # stream change (including one started outside Music Assistant).
-            if (
-                self._pending_media is not None
-                and source_id == self._pending_media_source_id
-                and time.monotonic() < self._pending_media_until
-            ):
-                self._attr_current_media = self._pending_media
-            else:
-                self._attr_current_media = None
-                self._last_media_uri = None
-
-        if source_id < 0 or not self._attr_powered:
-            self._attr_current_media = None
-            self._attr_active_source = None
-            self._pending_media = None
-            self._pending_media_source_id = -1
-            self._pending_media_until = 0.0
-            self._last_media_uri = None
-        elif self._attr_current_media is not None:
-            self._attr_active_source = getattr(self._attr_current_media, "source_id", None)
-        else:
-            self._attr_active_source = None
-
         prev_playback_state = self._attr_playback_state
-        if not self._attr_powered:
+        now = time.monotonic()
+        matches_media = (
+            self._attr_powered
+            and source_id == self._media_source_id
+            and stream_id >= 0
+            and (
+                stream_url == self._media_url
+                if stream_url
+                else self._media_stream_id in (-1, stream_id)
+            )
+        )
+        if not is_announce_source:
+            if self._pending_media is not None:
+                if matches_media and source_state == "playing":
+                    self._attr_current_media = self._pending_media
+                    self._pending_media = None
+                    self._pending_media_until = 0.0
+                    self._media_stream_id = stream_id
+                elif now >= self._pending_media_until:
+                    self.provider.logger.warning(
+                        "AmpliPi zone %s did not start requested playback "
+                        "(requested_source=%s, source=%s, state=%s, stream=%s)",
+                        self.zone_id,
+                        self._media_source_id,
+                        source_id,
+                        source_state,
+                        stream_id,
+                    )
+                    self._clear_media()
+            elif self._media_url is not None and not matches_media:
+                # An external player can replace the URL on the same file player.
+                self._clear_media()
+
+        if self._pending_media is not None or not self._attr_powered:
             self._attr_playback_state = PlaybackState.IDLE
-        elif source_id < 0:
-            self._attr_playback_state = PlaybackState.IDLE
+        elif is_announce_source and self._attr_current_media is not None:
+            # Keep the Music Assistant stream through AmpliPi's temporary preset.
+            self._attr_playback_state = PlaybackState.PAUSED
         elif source_state in {"playing", "buffering"}:
             self._attr_playback_state = PlaybackState.PLAYING
-        elif source_state in {"paused"}:
+        elif source_state == "paused":
             self._attr_playback_state = PlaybackState.PAUSED
         else:
             self._attr_playback_state = PlaybackState.IDLE
 
-        if self._pending_media is not None and time.monotonic() >= self._pending_media_until:
-            if self._attr_playback_state == PlaybackState.IDLE:
-                self.provider.logger.warning(
-                    "AmpliPi zone %s did not report playback after /api/play "
-                    "(source=%s, state=%s, input=%s, stream=%s)",
-                    self.zone_id,
-                    source_id,
-                    source_state,
-                    source_input,
-                    stream_id,
-                )
-                self._attr_current_media = None
-                self._attr_active_source = None
-                self._last_media_uri = None
-            self._pending_media = None
-            self._pending_media_source_id = -1
-            self._pending_media_until = 0.0
+        media = self._attr_current_media or self._pending_media
+        self._attr_active_source = getattr(media, "source_id", None)
+
+        # Music Assistant uses the elapsed time of the entire HTTP stream to
+        # locate the current song in a flow queue. Reset it only for a new stream.
+        if self._media_url is None and (
+            previous_source_id != source_id or previous_stream_id != stream_id
+        ):
+            self._attr_elapsed_time = 0
+            self._last_clock_tick = None
+        if (
+            not is_announce_source
+            and source_state == "playing"
+            and self._attr_playback_state == PlaybackState.PLAYING
+        ):
+            if self._last_clock_tick is not None:
+                self._attr_elapsed_time += now - self._last_clock_tick
+            self._last_clock_tick = now
+        else:
+            self._last_clock_tick = None
+        self._attr_elapsed_time_last_updated = time.time()
 
         if self._attr_playback_state != prev_playback_state:
             self._log_debug(
@@ -519,7 +513,8 @@ class AmpliPiPlayer(Player):
 
         # Authoritative announce detection from /api source/stream metadata.
         if is_announce_source and not self._announce_source_active:
-            was_playing = prev_playback_state == PlaybackState.PLAYING
+            self._announce_source_active = True
+            was_playing = prev_playback_state == PlaybackState.PLAYING and not self._sync_leader
             self._resume_after_announce = was_playing
             self._announce_snapshot_valid = False
             self._announce_snapshot_index = None
@@ -615,149 +610,19 @@ class AmpliPiPlayer(Player):
             self._announce_snapshot_item_id = None
             self._announce_snapshot_elapsed = 0.0
 
-        self._announce_source_active = is_announce_source
-
-        # Keep elapsed timer sane for UI even when AmpliPi API lacks per-track progress.
-        now = time.time()
-
-        if self._attr_playback_state == PlaybackState.PLAYING:
-            if self._attr_elapsed_time_last_updated:
-                self._attr_elapsed_time += max(0, now - self._attr_elapsed_time_last_updated)
-            self._attr_elapsed_time_last_updated = now
-            # If elapsed drifts past known duration, metadata is stale: clear current track.
-            duration = getattr(self._attr_current_media, "duration", None) if self._attr_current_media else None
-            if duration and self._attr_elapsed_time > float(duration) + 2:
-                self._attr_current_media = None
-                self._attr_elapsed_time = 0
-                self._attr_elapsed_time_last_updated = now
-        else:
-            self._attr_elapsed_time_last_updated = now
-
-        # Replay guard:
-        # Arm only when queue tail is reached (not generic attached-idle),
-        # then detach if same URI comes back/stays after grace period.
-        current_media_uri = self._current_media_uri()
-        tail_reached = self._queue_tail_reached()
-        if (
-            source_id >= 0
-            and current_media_uri
-            and tail_reached
-            and self._replay_guard_started_ts == 0.0
-        ):
-            self._replay_guard_started_ts = now
-            self._replay_guard_media_uri = current_media_uri
-            self._log_debug(
-                "replay_guard armed media_uri=%s reason=queue_tail",
-                current_media_uri,
-            )
-            # In your environment, queue-tail arm consistently occurs after replay starts.
-            # Stop immediately to avoid replaying the same track.
-            if (now - self._last_pause_cmd_ts) > 75.0:
-                self._log_debug(
-                    "replay_guard immediate detach on arm media_uri=%s",
-                    current_media_uri,
-                )
-                if self.last_stream_id >= 0:
-                    await self.provider._request(
-                        self.host,
-                        "DELETE",
-                        f"/api/streams/{self.last_stream_id}",
-                    )
-                await self._set_zone({"mute": True})
-                await self._set_zone({"source_id": -1})
-                self._attr_powered = False
-                self._attr_playback_state = PlaybackState.IDLE
-                self._attr_elapsed_time = 0
-                self._attr_elapsed_time_last_updated = now
-                self._attr_current_media = None
-                self._replay_guard_started_ts = 0.0
-                self._replay_guard_media_uri = None
-                self.update_state()
-                return
-
-        if self._replay_guard_started_ts > 0.0:
-            # cancel guard on natural state changes
-            if source_id < 0 or not current_media_uri or current_media_uri != self._replay_guard_media_uri:
-                self._replay_guard_started_ts = 0.0
-                self._replay_guard_media_uri = None
-            # If replay already restarted on the same URI after guard matured,
-            # stop it immediately instead of waiting extra time.
-            elif (
-                self._attr_playback_state == PlaybackState.PLAYING
-                and (now - self._replay_guard_started_ts) >= 25.0
-                and (now - self._last_pause_cmd_ts) > 75.0
-            ):
-                self._log_debug(
-                    "replay_guard immediate detach on replay media_uri=%s age=%.1fs",
-                    self._replay_guard_media_uri,
-                    now - self._replay_guard_started_ts,
-                )
-                if self.last_stream_id >= 0:
-                    await self.provider._request(
-                        self.host,
-                        "DELETE",
-                        f"/api/streams/{self.last_stream_id}",
-                    )
-                await self._set_zone({"mute": True})
-                await self._set_zone({"source_id": -1})
-                self._attr_powered = False
-                self._attr_playback_state = PlaybackState.IDLE
-                self._attr_elapsed_time = 0
-                self._attr_elapsed_time_last_updated = now
-                self._attr_current_media = None
-                self._replay_guard_started_ts = 0.0
-                self._replay_guard_media_uri = None
-                self.update_state()
-                return
-            elif (now - self._replay_guard_started_ts) >= 30.0 and (now - self._last_pause_cmd_ts) > 75.0:
-                self._log_debug(
-                    "replay_guard detach media_uri=%s age=%.1fs",
-                    self._replay_guard_media_uri,
-                    now - self._replay_guard_started_ts,
-                )
-                await self._set_zone({"source_id": -1})
-                self._attr_powered = False
-                self._attr_playback_state = PlaybackState.IDLE
-                self._attr_elapsed_time = 0
-                self._attr_elapsed_time_last_updated = now
-                self._attr_current_media = None
-                self._replay_guard_started_ts = 0.0
-                self._replay_guard_media_uri = None
-                self.update_state()
-                return
-
-        # Keep grouped follower UI in MA aligned with leader state/media.
-        if self._sync_leader:
+        # Only mirror the leader while this zone is routed to its source.
+        # AmpliPi can temporarily move an individual room for an announcement.
+        if self._sync_leader and not is_announce_source:
             leader = self.provider.get_mass_player(self._sync_leader)
-            if isinstance(leader, AmpliPiPlayer):
+            if isinstance(leader, AmpliPiPlayer) and source_id >= 0 and source_id == leader.last_source_id:
                 self._attr_playback_state = leader.playback_state
                 self._attr_current_media = leader.current_media
                 self._attr_active_source = leader.active_source
                 self._attr_elapsed_time = leader.elapsed_time
                 self._attr_elapsed_time_last_updated = leader.elapsed_time_last_updated
-                # avoid "Off" while source is active as part of grouped playback
-                if source_id >= 0:
-                    self._attr_powered = True
-        elif source_id >= 0 and self._attr_playback_state == PlaybackState.PLAYING:
-            # Self-heal: ensure group members stay attached to leader source during playback.
-            # This guards against missing/late set_members calls from MA syncgroup flows.
-            for member_id in self._attr_group_members:
-                if member_id == self.player_id:
-                    continue
-                member = self.provider.get_mass_player(member_id)
-                if not isinstance(member, AmpliPiPlayer):
-                    continue
-                if member.last_source_id != source_id or not member.powered:
-                    self._log_debug(
-                        "poll self-heal attach member=%s to source_id=%s (member_source=%s)",
-                        member.player_id,
-                        source_id,
-                        member.last_source_id,
-                    )
-                    await member._set_zone({"source_id": source_id, "mute": False, "disabled": False})
-                    member._sync_leader = self.player_id
-                    member._attr_powered = True
-                    member.update_state()
+            else:
+                self._attr_current_media = None
+                self._attr_active_source = None
 
         self.update_state()
 
@@ -778,6 +643,12 @@ class AmpliPiPlayer(Player):
                 await leader.power(powered)
             return
 
+        async with self._transport_lock:
+            self._transport_generation += 1
+            await self._set_power(powered)
+
+    async def _set_power(self, powered: bool) -> None:
+        """Apply a power change while transport commands are serialized."""
         if powered:
             # Power-on should not implicitly join an already playing source used by other zones.
             data = await self.provider._request(self.host, "GET", "/api")
@@ -849,7 +720,9 @@ class AmpliPiPlayer(Player):
                 live_shared_zone_ids = {
                     int(z.get("id", -1))
                     for z in zones
-                    if int(z.get("source_id", -1)) == self.last_source_id and int(z.get("id", -1)) >= 0
+                    if self.last_source_id >= 0
+                    and int(z.get("source_id", -1)) == self.last_source_id
+                    and int(z.get("id", -1)) >= 0
                 }
                 for mass_player in self.provider.get_all_mass_players():
                     if not isinstance(mass_player, AmpliPiPlayer):
@@ -891,6 +764,7 @@ class AmpliPiPlayer(Player):
                 member._attr_volume_muted = True
                 member._attr_powered = False
                 member._attr_playback_state = PlaybackState.IDLE
+                member._clear_media()
                 member._sync_leader = None
                 member.update_state()
 
@@ -900,32 +774,41 @@ class AmpliPiPlayer(Player):
             await asyncio.sleep(0.15)
             await self._set_zone({"source_id": -1})
 
-            # If no zones remain attached to the prior source, stop/delete backing stream
-            # so AmpliPi does not continue playback silently.
+            # AmpliPi can reuse the same file player ID for Home Assistant audio.
+            # Only delete the stream if the URL still identifies our playback.
             try:
-                if self.last_source_id >= 0 and self.last_stream_id >= 0:
+                if self._media_source_id >= 0 and self._media_url is not None:
                     latest = await self.provider._request(self.host, "GET", "/api")
-                    zones_after = latest.get("zones", [])
-                    source_still_in_use = any(
-                        int(z.get("source_id", -1)) == self.last_source_id for z in zones_after
+                    source = next(
+                        (s for s in latest.get("sources", []) if s.get("id") == self._media_source_id),
+                        {},
                     )
-                    if not source_still_in_use:
+                    stream_id = self._parse_stream_id(source.get("input"))
+                    owns_stream = stream_id >= 0 and any(
+                        s.get("id") == stream_id and s.get("url") == self._media_url
+                        for s in latest.get("streams", [])
+                    )
+                    source_still_in_use = any(
+                        int(z.get("source_id", -1)) == self._media_source_id
+                        for z in latest.get("zones", [])
+                    )
+                    if owns_stream and not source_still_in_use:
                         try:
                             await self.provider._request(
                                 self.host,
                                 "DELETE",
-                                f"/api/streams/{self.last_stream_id}",
+                                f"/api/streams/{stream_id}",
                             )
                             self._log_debug(
                                 "power(False) deleted stream_id=%s after last zone detached",
-                                self.last_stream_id,
+                                stream_id,
                             )
                         except Exception as err:  # noqa: BLE001
                             # Stream can already be gone due to concurrent cleanup; ignore 404.
                             if getattr(err, "status", None) == 404:
                                 self._log_debug(
                                     "power(False) stream cleanup skipped: stream_id=%s already removed",
-                                    self.last_stream_id,
+                                    stream_id,
                                 )
                             else:
                                 raise
@@ -935,9 +818,7 @@ class AmpliPiPlayer(Player):
             self._attr_volume_muted = True
             self._attr_powered = False
             self._attr_playback_state = PlaybackState.IDLE
-            self._attr_elapsed_time = 0
-            self._attr_elapsed_time_last_updated = time.time()
-            self._attr_current_media = None
+            self._clear_media()
         self.update_state()
 
     async def volume_set(self, volume_level: int) -> None:
@@ -953,66 +834,27 @@ class AmpliPiPlayer(Player):
         self.update_state()
 
     async def play(self) -> None:
-        now = time.time()
-        # Debounce duplicate play requests: MA may issue rapid repeat PLAY calls
-        # while state converges, which can cause stream reconnect/log spam.
-        if (
-            self._attr_playback_state == PlaybackState.PLAYING
-            and not self._attr_volume_muted
-            and (now - self._last_play_cmd_ts) < 2.0
-        ):
-            self._log_debug("skip duplicate play within debounce window")
+        if self._announce_source_active or self._pending_media is not None:
             return
 
-        self._last_play_cmd_ts = now
         self._log_action("play", stream_id=self.last_stream_id, source_id=self.last_source_id)
-        prev_state = self._attr_playback_state
-        prev_elapsed = float(self._attr_elapsed_time or 0)
         await self._set_zone({"mute": False})
         await self._play_with_retry()
         await self.poll()
-        # On resume-from-pause, preserve elapsed position for UI continuity.
-        if (
-            self._attr_playback_state == PlaybackState.PLAYING
-            and prev_state in (PlaybackState.PAUSED, PlaybackState.PLAYING)
-            and prev_elapsed > 0
-        ):
-            self._attr_elapsed_time = prev_elapsed
-        elif self._attr_playback_state == PlaybackState.PLAYING:
-            self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        self.update_state()
-        self._sync_child_states_from_leader()
 
     async def pause(self) -> None:
         self._log_action("pause", stream_id=self.last_stream_id, source_id=self.last_source_id)
-        self._last_pause_cmd_ts = time.time()
         did_pause = await self._exec_stream_cmd("pause")
         if not did_pause:
             await self._set_zone({"mute": True})
         self._attr_playback_state = PlaybackState.PAUSED
+        self._last_clock_tick = None
+        self._attr_elapsed_time_last_updated = time.time()
         self.update_state()
         self._sync_child_states_from_leader()
 
     async def stop(self) -> None:
-        self._log_action("stop", stream_id=self.last_stream_id, source_id=self.last_source_id)
-        # Syncgroup virtual player power-off often routes as STOP to child players,
-        # not POWER(False). Mirror shutdown behavior here so all linked zones detach.
-        self._log_debug("stop() invoked; applying group-aware mute+detach behavior")
-        try:
-            await self.power(False)
-            return
-        except Exception:
-            self._log_debug("stop() fallback to legacy stop path due to power(False) failure", exc_info=True)
-
-        await self._exec_stream_cmd("stop")
-        await self._set_zone({"source_id": -1})
-        self._attr_playback_state = PlaybackState.IDLE
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
-        self._attr_current_media = None
-        self.update_state()
-        self._sync_child_states_from_leader()
+        await self.power(False)
 
     async def set_members(
         self,
@@ -1079,17 +921,6 @@ class AmpliPiPlayer(Player):
 
     async def play_media(self, media: PlayerMedia) -> None:
         """Play media URL/path on selected AmpliPi source."""
-        resolved_media_uri = await self._resolve_playable_uri(media)
-        self._log_action(
-            "play_media_start",
-            uri=media.uri,
-            resolved_uri=resolved_media_uri,
-            sync_leader=self._sync_leader,
-        )
-        self._last_play_media_start_ts = time.time()
-        self._replay_guard_started_ts = 0.0
-        self._replay_guard_media_uri = None
-        self._last_media_uri = resolved_media_uri or media.uri
         # If play is invoked on a synced child, route to leader so grouped zones
         # are handled coherently.
         if self._sync_leader:
@@ -1098,12 +929,22 @@ class AmpliPiPlayer(Player):
                 await leader.play_media(media)
             return
 
+        async with self._transport_lock:
+            self._transport_generation += 1
+            await self._start_media(media)
+        await self.poll()
+        self._sync_child_states_from_leader()
+
+    async def _start_media(self, media: PlayerMedia) -> None:
+        """Start the firmware file player and route the requested zones."""
+        resolved_media_uri = await self._resolve_playable_uri(media)
         data = await self.provider._request(self.host, "GET", "/api")
         zone = next((z for z in data.get("zones", []) if int(z.get("id", -1)) == self.zone_id), None)
         current_zone_source = int((zone or {}).get("source_id", -1))
         selected_source_id = self._select_source_for_play(
             data.get("sources", []),
             data.get("zones", []),
+            current_zone_source,
         )
         self._log_action(
             "play_media_source_selected",
@@ -1119,19 +960,14 @@ class AmpliPiPlayer(Player):
         # Avoid resetting volume on queue track changes/seek operations.
         if current_zone_source < 0 or current_zone_source != selected_source_id:
             play_payload["vol_f"] = self.play_vol_f
-        await self.provider._request(
-            self.host,
-            "POST",
-            "/api/play",
-            play_payload,
-        )
-        # Keep the MA queue identity while AmpliPi creates/attaches its stream.
-        # A successful command is not proof that the source is playing yet.
+        # The firmware starts playback itself. A second play command could hit
+        # the previous stream or reopen a URL that Music Assistant has finished.
+        await self.provider._request(self.host, "POST", "/api/play", play_payload)
+        self._clear_media()
         self._pending_media = media
-        self._pending_media_source_id = selected_source_id
+        self._media_url = resolved_media_uri
+        self._media_source_id = selected_source_id
         self._pending_media_until = time.monotonic() + 30.0
-        self._attr_current_media = media
-        self._attr_active_source = getattr(media, "source_id", None)
         await self._set_zone({"source_id": selected_source_id, "mute": False})
 
         # Ensure currently grouped members are explicitly attached to the same source.
@@ -1145,9 +981,3 @@ class AmpliPiPlayer(Player):
             member._sync_leader = self.player_id
             member._attr_powered = True
             member.update_state()
-
-        await self._play_with_retry()
-        self._last_play_cmd_ts = time.time()
-        await self.poll()
-        self.update_state()
-        self._sync_child_states_from_leader()
